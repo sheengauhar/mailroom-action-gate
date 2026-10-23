@@ -250,7 +250,7 @@ def create_app(model=None, store: Optional[Store] = None) -> Starlette:
         try:
             pub.verify(sig, msg)
             return True
-        except InvalidSignature:
+        except (InvalidSignature, ValueError):
             return False
 
     async def commit(body: dict) -> Response:
