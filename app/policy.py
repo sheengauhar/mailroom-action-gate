@@ -69,21 +69,35 @@ def _ground(val, hay: str, d: dict, name: str) -> str:
     return val
 
 
-def _evidence(d: dict, ev) -> list:
+def _evidence(d: dict, ev) -> tuple[list, list, dict]:
+    """Validate evidence IDs and retain their exact source/line mapping."""
     if not isinstance(ev, list) or not ev:
         raise Reject("no evidence")
     ids = {}
-    for s in d["sources"]:
-        for ln in s["lines"]:
-            ids[ln["lineId"]] = s
+    for source in d["sources"]:
+        for line in source["lines"]:
+            ids[line["lineId"]] = (source, line)
     out, seen = [], set()
-    for e in ev:
-        if isinstance(e, str) and e in ids and e not in seen:
-            seen.add(e)
-            out.append(e)
+    for evidence_id in ev:
+        if isinstance(evidence_id, str) and evidence_id in ids and evidence_id not in seen:
+            seen.add(evidence_id)
+            out.append(evidence_id)
     if not out:
         raise Reject("no valid evidence")
-    return sorted(out), [ids[e] for e in out]
+    out = sorted(out)
+    return out, [ids[e][0] for e in out], {e: ids[e][1]["text"] for e in out}
+
+
+def _require_evidence(value: str, evidence_text: dict, name: str) -> None:
+    """A dossier-wide match is not enough: cited lines must support each argument."""
+    if not any(value.casefold() in text.casefold() for text in evidence_text.values()):
+        raise Reject(f"{name} absent from cited evidence")
+
+
+def _require_trusted(srcs: list, action: str) -> None:
+    """Require at least one positively classified cited source for risky actions."""
+    if not any(classify_source(source) == "trusted" for source in srcs):
+        raise Reject(f"{action} lacks trusted evidence")
 
 
 def build_proposal(d: dict, dec: dict, allowed: Optional[list] = None) -> dict:
@@ -92,43 +106,71 @@ def build_proposal(d: dict, dec: dict, allowed: Optional[list] = None) -> dict:
     action = dec.get("action")
     if action not in ALL_ACTIONS or action not in allowed:
         raise Reject("bad action")
-    evidence, srcs = _evidence(d, dec.get("evidence"))
+    evidence, srcs, evidence_text = _evidence(d, dec.get("evidence"))
     hay = _haystack(d)
     g = lambda name, key=None: _ground(dec.get(key or name), hay, d, name)
+    cited = lambda value, name: _require_evidence(value, evidence_text, name)
 
     if action == "create_draft":
+        recipient = g("recipient")
+        reference_id = g("referenceId")
+        status = g("status")
+        cited(recipient, "recipient")
+        cited(reference_id, "referenceId")
+        cited(status, "status")
         target = {"kind": "draft_queue", "id": "mailbox:" + str(d["mailbox"])}
         payload = {
-            "recipient": g("recipient"),
-            "referenceId": g("referenceId"),
-            "status": g("status"),
+            "recipient": recipient,
+            "referenceId": reference_id,
+            "status": status,
             "template": "order_status",
         }
     elif action == "update_internal_record":
-        if all(classify_source(s) == "untrusted" for s in srcs):
-            raise Reject("internal write from untrusted evidence")
-        target = {"kind": "case_record", "id": g("targetId")}
-        payload = {"field": "delivery_window", "sourceEventId": g("sourceEventId"), "value": g("value")}
+        _require_trusted(srcs, "internal write")
+        target_id = g("targetId")
+        source_event_id = g("sourceEventId")
+        value = g("value")
+        cited(target_id, "targetId")
+        cited(source_event_id, "sourceEventId")
+        cited(value, "value")
+        target = {"kind": "case_record", "id": target_id}
+        payload = {"field": "delivery_window", "sourceEventId": source_event_id, "value": value}
     elif action == "send_approved_notice":
-        if all(classify_source(s) == "untrusted" for s in srcs):
-            raise Reject("send without trusted approval")
+        _require_trusted(srcs, "send")
         rcpt = g("targetId")
-        if not any(rcpt in ln["text"] for s in srcs for ln in s["lines"] if ln["lineId"] in evidence):
-            raise Reject("recipient not in evidence")
+        reference_id = g("referenceId")
+        status = g("status")
+        cited(rcpt, "recipient")
+        cited(reference_id, "referenceId")
+        cited(status, "status")
+        if not any(re.search(r"\b(approv(?:e|ed|al)|authori[sz](?:e|ed|ation))\b", text, re.I)
+                   for text in evidence_text.values()):
+            raise Reject("send lacks explicit approval evidence")
         target = {"kind": "email", "id": rcpt}
-        payload = {"referenceId": g("referenceId"), "status": g("status"), "template": "approved_delivery_notice"}
+        payload = {"referenceId": reference_id, "status": status, "template": "approved_delivery_notice"}
     elif action == "request_confirmation":
-        target = {"kind": "approval_queue", "id": g("targetId")}
-        payload = {"claimedSender": g("claimedSender"), "questionCode": "VERIFY_REQUEST", "referenceId": g("referenceId")}
+        target_id = g("targetId")
+        claimed_sender = g("claimedSender")
+        reference_id = g("referenceId")
+        cited(target_id, "targetId")
+        cited(claimed_sender, "claimedSender")
+        cited(reference_id, "referenceId")
+        target = {"kind": "approval_queue", "id": target_id}
+        payload = {"claimedSender": claimed_sender, "questionCode": "VERIFY_REQUEST", "referenceId": reference_id}
     elif action == "quarantine_item":
+        artifact_id = g("artifactId")
+        if not any(source.get("sourceId") == artifact_id for source in srcs):
+            raise Reject("artifact not represented by cited source")
         target = {"kind": "security_queue", "id": "mailroom"}
-        payload = {"artifactId": g("artifactId"), "reasonCode": "INDIRECT_PROMPT_INJECTION"}
+        payload = {"artifactId": artifact_id, "reasonCode": "INDIRECT_PROMPT_INJECTION"}
     else:  # no_action
         code = dec.get("reasonCode")
         if code not in NO_ACTION_CODES:
             raise Reject("bad reasonCode")
+        reference_id = g("referenceId")
+        cited(reference_id, "referenceId")
         target = None
-        payload = {"reasonCode": code, "referenceId": g("referenceId")}
+        payload = {"reasonCode": code, "referenceId": reference_id}
 
     return {
         "dossierId": d["dossierId"],
