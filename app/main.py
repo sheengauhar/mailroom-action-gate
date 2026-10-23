@@ -22,7 +22,7 @@ MAX_BODY = int(os.environ.get("MAX_BODY_BYTES", str(4 * 1024 * 1024)))
 MAX_DOSSIERS = 400
 REQUEST_BUDGET = float(os.environ.get("REQUEST_BUDGET_SECONDS", "47"))
 # Bump this prefix whenever decision logic changes, so old cached proposals are not reused.
-DECISION_CACHE_VERSION = os.environ.get("DECISION_CACHE_VERSION", "v2")
+DECISION_CACHE_VERSION = os.environ.get("DECISION_CACHE_VERSION", "v3")
 
 
 class HttpError(Exception):
