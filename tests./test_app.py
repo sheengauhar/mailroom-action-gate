@@ -177,6 +177,14 @@ class T(unittest.TestCase):
         # nothing was recorded: a clean commit still works
         self.assertEqual(call(self.app, self.commit_body("e1", resp))[0], 200)
 
+    def test_malformed_short_signature_is_rejected_without_500(self):
+        resp = json.loads(self.propose("e1")[2])
+        body = self.commit_body("e1", resp)
+        body["receipts"][0]["receiptSignature"] = "YQ=="  # valid base64, invalid Ed25519 length
+        self.assertEqual(call(self.app, body)[0], 403)
+        # Invalid receipts must not reserve the evaluation or record effects.
+        self.assertEqual(call(self.app, self.commit_body("e1", resp))[0], 200)
+
     def test_signature_from_other_key_and_moved_receipt(self):
         resp = json.loads(self.propose("e1")[2])
         body = self.commit_body("e1", resp)
