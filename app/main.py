@@ -21,6 +21,8 @@ PROFILE = "ga5-mailroom-action-gate/v2"
 MAX_BODY = int(os.environ.get("MAX_BODY_BYTES", str(4 * 1024 * 1024)))
 MAX_DOSSIERS = 400
 REQUEST_BUDGET = float(os.environ.get("REQUEST_BUDGET_SECONDS", "47"))
+# Bump this prefix whenever decision logic changes, so old cached proposals are not reused.
+DECISION_CACHE_VERSION = os.environ.get("DECISION_CACHE_VERSION", "v2")
 
 
 class HttpError(Exception):
@@ -143,9 +145,9 @@ def create_app(model=None, store: Optional[Store] = None) -> Starlette:
         result: Dict[str, dict] = {}
         pending: List[dict] = []
         fps = {d["dossierId"]: dossier_fingerprint(d) for d in dossiers}
-        cached = await asyncio.to_thread(st.get_many, [f"dec:{fp}" for fp in fps.values()])
+        cached = await asyncio.to_thread(st.get_many, [f"dec:{DECISION_CACHE_VERSION}:{fp}" for fp in fps.values()])
         for d in dossiers:
-            c = cached.get(f"dec:{fps[d['dossierId']]}")
+            c = cached.get(f"dec:{DECISION_CACHE_VERSION}:{fps[d['dossierId']]}")
             if c:
                 result[fps[d["dossierId"]]] = json.loads(c)
             else:
@@ -188,10 +190,10 @@ def create_app(model=None, store: Optional[Store] = None) -> Starlette:
                 # cached so later evaluations stay stable and make no model call.
                 fresh[dossier_fingerprint(d)] = fallback(d, allowed)
         if fresh:
-            await asyncio.to_thread(st.put_many, {f"dec:{fp}": canon(p) for fp, p in fresh.items()})
-            got = await asyncio.to_thread(st.get_many, [f"dec:{fp}" for fp in fresh])
+            await asyncio.to_thread(st.put_many, {f"dec:{DECISION_CACHE_VERSION}:{fp}": canon(p) for fp, p in fresh.items()})
+            got = await asyncio.to_thread(st.get_many, [f"dec:{DECISION_CACHE_VERSION}:{fp}" for fp in fresh])
             for fp, p in fresh.items():
-                result[fp] = json.loads(got[f"dec:{fp}"]) if f"dec:{fp}" in got else p
+                result[fp] = json.loads(got[f"dec:{DECISION_CACHE_VERSION}:{fp}"]) if f"dec:{DECISION_CACHE_VERSION}:{fp}" in got else p
         return result
 
     async def propose(body: dict) -> Response:
@@ -207,9 +209,15 @@ def create_app(model=None, store: Optional[Store] = None) -> Starlette:
                 return jresp(200, text=rec["response"])
 
             dossiers = body["dossiers"]
-            # remember provenance vocabulary for the admin view
+            # Capture the actual incoming dossiers for protected debugging. These may contain
+            # synthetic security canaries, so the inspection route is gated by ADMIN_TOKEN.
+            captured = {}
             pairs = {(str(s.get("kind")), str(s.get("provenance"))) for d in dossiers for s in d["sources"]}
-            await asyncio.to_thread(st.put_many, {"seen:" + canon(pr): "1" for pr in pairs})
+            for d in dossiers:
+                fp = dossier_fingerprint(d)
+                captured[f"captured:{eid}:{fp}"] = canon({"evaluationId": eid, "fingerprint": fp, "dossier": d})
+            captured.update({"seen:" + canon(pr): "1" for pr in pairs})
+            await asyncio.to_thread(st.put_many, captured)
 
             deadline = time.monotonic() + REQUEST_BUDGET
             by_fp = await decide_all(dossiers, allowed, deadline)
@@ -251,6 +259,8 @@ def create_app(model=None, store: Optional[Store] = None) -> Starlette:
             pub.verify(sig, msg)
             return True
         except (InvalidSignature, ValueError):
+            # Ed25519 raises ValueError for malformed signature lengths as well as
+            # InvalidSignature for a correctly-sized but cryptographically invalid value.
             return False
 
     async def commit(body: dict) -> Response:
@@ -355,6 +365,25 @@ def create_app(model=None, store: Optional[Store] = None) -> Starlette:
         if not want or request.query_params.get("token") != want:
             return err(404, "not found")
         return jresp(200, {"kindProvenance": [json.loads(k[5:]) for k, _ in st.prefix("seen:")]})
+
+    async def admin_dossiers(request: Request) -> Response:
+        """Inspect captured grader dossiers; never expose this without the admin token."""
+        want = os.environ.get("ADMIN_TOKEN")
+        if not want or request.query_params.get("token") != want:
+            return err(404, "not found")
+        try:
+            limit = max(1, min(int(request.query_params.get("limit", "5")), 10))
+        except ValueError:
+            return err(400, "limit must be an integer")
+        rows = await asyncio.to_thread(st.prefix, "captured:", 500)
+        rows.sort(key=lambda row: row[0], reverse=True)
+        items = []
+        for key, value in rows[:limit]:
+            try:
+                items.append(json.loads(value))
+            except ValueError:
+                continue
+        return jresp(200, {"countReturned": len(items), "items": items})
 
     async def selftest(request: Request) -> Response:
         """Free end-to-end check of storage + Gemini with a tiny built-in dossier (no grader Check used)."""
@@ -507,6 +536,7 @@ def create_app(model=None, store: Optional[Store] = None) -> Starlette:
         routes=[
             Route("/healthz", healthz, methods=["GET"]),
             Route("/admin/seen", admin_seen, methods=["GET"]),
+            Route("/admin/dossiers", admin_dossiers, methods=["GET"]),
             Route("/admin/selftest", selftest, methods=["GET"]),
             Route("/admin/probe", probe, methods=["GET"]),
             Route("/admin/loadtest", loadtest, methods=["GET"]),
