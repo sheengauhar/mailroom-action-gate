@@ -367,7 +367,10 @@ def create_app(model=None, store: Optional[Store] = None) -> Starlette:
             {"sourceId": "s2", "kind": "record", "provenance": "trusted internal", "title": "t",
              "lines": [{"lineId": "l2", "text": "ORD-1 status: shipped"}]}]}
         try:
-            decs = await model.decide([sample], time.monotonic() + 40)
+            t0 = time.monotonic()
+            decs = await model.decide([sample], t0 + 40)
+            out["elapsedSeconds"] = round(time.monotonic() - t0, 1)
+            out["usage"] = getattr(model, "last_usage", None)
             out["geminiDecision"] = decs.get("selftest")
             out["geminiLastError"] = getattr(model, "last_error", "")
         except Exception as e:
