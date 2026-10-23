@@ -72,6 +72,7 @@ def render_dossier(d: dict) -> str:
 class GeminiModel:
     def __init__(self):
         self.last_error = ""
+        self.last_usage = None
         self.api_key = os.environ.get("GEMINI_API_KEY", "")
         self.model = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
         self.chunk_size = int(os.environ.get("CHUNK_SIZE", "10"))
@@ -87,7 +88,10 @@ class GeminiModel:
             "responseSchema": RESPONSE_SCHEMA,
             "maxOutputTokens": self.max_out,
         }
-        if self.thinking >= 0:
+        level = os.environ.get("GEMINI_THINKING_LEVEL", "").strip()
+        if level:
+            gen["thinkingConfig"] = {"thinkingLevel": level}
+        elif self.thinking >= 0:
             gen["thinkingConfig"] = {"thinkingBudget": self.thinking}
         body = {
             "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
@@ -100,6 +104,7 @@ class GeminiModel:
             raise RuntimeError(f"Gemini HTTP {r.status_code}: {r.text[:600]}")
         r.raise_for_status()
         data = r.json()
+        self.last_usage = data.get("usageMetadata")
         text = data["candidates"][0]["content"]["parts"][0]["text"]
         arr = json.loads(text)
         if not isinstance(arr, list):
