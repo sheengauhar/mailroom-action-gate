@@ -71,6 +71,7 @@ def render_dossier(d: dict) -> str:
 
 class GeminiModel:
     def __init__(self):
+        self.last_error = ""
         self.api_key = os.environ.get("GEMINI_API_KEY", "")
         self.model = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
         self.chunk_size = int(os.environ.get("CHUNK_SIZE", "10"))
@@ -95,6 +96,8 @@ class GeminiModel:
         }
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:generateContent"
         r = await client.post(url, json=body, headers={"x-goog-api-key": self.api_key}, timeout=timeout)
+        if getattr(r, "status_code", 200) >= 400:
+            raise RuntimeError(f"Gemini HTTP {r.status_code}: {r.text[:600]}")
         r.raise_for_status()
         data = r.json()
         text = data["candidates"][0]["content"]["parts"][0]["text"]
@@ -112,7 +115,9 @@ class GeminiModel:
                 async with self.sem:
                     arr = await self._call(client, chunk, min(self.call_timeout, remaining - 1))
                 return {x.get("dossierId"): x for x in arr if isinstance(x.get("dossierId"), str)}
-            except Exception:
+            except Exception as e:
+                self.last_error = f"{type(e).__name__}: {str(e)[:600]}"
+                print("MODEL_ERROR", self.last_error, flush=True)
                 await asyncio.sleep(0.5 + attempt)
         return {}
 
