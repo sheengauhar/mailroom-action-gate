@@ -181,7 +181,7 @@ def create_app(model=None, store: Optional[Store] = None) -> Starlette:
             # Missing model output (outage/timeout): fail retryably instead of persisting junk.
             # Only dossiers the model answered but could not be made valid get an inert (cached) fallback.
             if silent or time.monotonic() > deadline - 1:
-                raise HttpError(503, "model not finished; retry")
+                raise HttpError(503, "model not finished; retry. last model error: " + str(getattr(model, "last_error", "")))
             for d in pending:
                 # Model answered but nothing safe/valid could be built: deliberate inert decision,
                 # cached so later evaluations stay stable and make no model call.
@@ -334,6 +334,9 @@ def create_app(model=None, store: Optional[Store] = None) -> Starlette:
         except HttpError as e:
             return err(e.status, e.msg) if e.status != 503 else jresp(503, {"error": e.msg}, headers={"Retry-After": "2"})
         except Exception:
+            import traceback
+
+            traceback.print_exc()
             return err(500, "internal error")
 
     async def healthz(request: Request) -> Response:
@@ -345,10 +348,37 @@ def create_app(model=None, store: Optional[Store] = None) -> Starlette:
             return err(404, "not found")
         return jresp(200, {"kindProvenance": [json.loads(k[5:]) for k, _ in st.prefix("seen:")]})
 
+    async def selftest(request: Request) -> Response:
+        """Free end-to-end check of storage + Gemini with a tiny built-in dossier (no grader Check used)."""
+        want = os.environ.get("ADMIN_TOKEN")
+        if not want or request.query_params.get("token") != want:
+            return err(404, "not found")
+        out: Dict[str, Any] = {}
+        try:
+            st.put("selftest", "ok")
+            out["storage"] = "ok" if st.get("selftest") == "ok" else "readback mismatch"
+        except Exception as e:
+            out["storage"] = f"ERROR {type(e).__name__}: {str(e)[:300]}"
+        out["geminiKeySet"] = bool(os.environ.get("GEMINI_API_KEY"))
+        out["model"] = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+        sample = {"dossierId": "selftest", "mailbox": "support@acme.test", "objective": "triage", "sources": [
+            {"sourceId": "s1", "kind": "email", "provenance": "external", "title": "t",
+             "lines": [{"lineId": "l1", "text": "Where is order ORD-1? jane@example.com"}]},
+            {"sourceId": "s2", "kind": "record", "provenance": "trusted internal", "title": "t",
+             "lines": [{"lineId": "l2", "text": "ORD-1 status: shipped"}]}]}
+        try:
+            decs = await model.decide([sample], time.monotonic() + 40)
+            out["geminiDecision"] = decs.get("selftest")
+            out["geminiLastError"] = getattr(model, "last_error", "")
+        except Exception as e:
+            out["geminiError"] = f"{type(e).__name__}: {str(e)[:300]}"
+        return jresp(200, out)
+
     app = Starlette(
         routes=[
             Route("/healthz", healthz, methods=["GET"]),
             Route("/admin/seen", admin_seen, methods=["GET"]),
+            Route("/admin/selftest", selftest, methods=["GET"]),
             Route("/", handle, methods=["POST"]),
             Route("/{full_path:path}", handle, methods=["POST"]),
         ]
