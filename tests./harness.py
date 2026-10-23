@@ -28,8 +28,8 @@ def call(app, body, method="POST", path="/", raw=None):
             elif msg["type"] == "http.response.body":
                 out["body"] += msg.get("body", b"")
 
-        scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": method, "path": path,
-                 "raw_path": path.encode(), "query_string": b"", "root_path": "", "scheme": "https",
+        scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": method, "path": path.split("?")[0],
+                 "raw_path": path.split("?")[0].encode(), "query_string": (path.split("?", 1)[1].encode() if "?" in path else b""), "root_path": "", "scheme": "https",
                  "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(data)).encode())],
                  "client": ("1.2.3.4", 1), "server": ("x", 443)}
         await app(scope, receive, send)
