@@ -1,0 +1,21 @@
+services:
+  - type: web
+    name: mailroom-agent
+    runtime: python
+    plan: starter            # persistent disks need a paid plan; see README for the free Postgres option
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:build_default_app --factory --host 0.0.0.0 --port $PORT --workers 1
+    healthCheckPath: /healthz
+    disk:
+      name: mailroom-data
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: DB_PATH
+        value: /var/data/mailroom.db
+      - key: GEMINI_API_KEY
+        sync: false          # paste in the Render dashboard, never commit it
+      - key: GEMINI_MODEL
+        value: gemini-2.5-flash
+      - key: PYTHON_VERSION
+        value: 3.12.4
